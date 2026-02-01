@@ -9,8 +9,12 @@
 #include "ezio.hh"
 #include "abstract_packet_queue.hh"
 
+
 using namespace std;
 
+uint64_t FIXED_DELAY_MS = 5;
+uint64_t FIXED_LOSS_START = 2500;
+uint64_t FIXED_LOSS_DURATION = 100;
 LinkQueue::LinkQueue( const string & link_name, const string & filename, const string & logfile,
                       const bool repeat, const bool graph_throughput, const bool graph_delay,
                       unique_ptr<AbstractPacketQueue> && packet_queue,
@@ -26,7 +30,13 @@ LinkQueue::LinkQueue( const string & link_name, const string & filename, const s
       throughput_graph_( nullptr ),
       delay_graph_( nullptr ),
       repeat_( repeat ),
-      finished_( false )
+      finished_( false ),
+      loss_window_start_(FIXED_LOSS_START ),  // ms
+      loss_window_duration_( FIXED_LOSS_DURATION ),                  // ms
+      in_loss_window_( false ),
+      rng_( std::random_device{}() ^ static_cast<unsigned int>(reinterpret_cast<uintptr_t>(this)) ),  // 种子 = 随机设备值 ^ 实例地址
+      dist_( 0, 99 )  // 分布范围：0 到 99（共100个整数，便于按百分比控制）
+      
 {
     assert_not_root();
 
@@ -37,6 +47,29 @@ LinkQueue::LinkQueue( const string & link_name, const string & filename, const s
         throw runtime_error( filename + ": error opening for reading" );
     }
 
+    // ifstream config_file( "/home/xiangjie/mahimahi/config.txt" );
+
+    // if ( not config_file.good() ) {
+    //     throw runtime_error( "error opening config for reading" );
+    // }
+
+    // // 第一行是延迟
+    // string line;
+    // getline( config_file, line );
+    // FIXED_DELAY_MS = myatoi( line );
+
+    // // 第二行是丢包窗口开始时间
+    // getline( config_file, line );
+    // loss_window_start_ = myatoi( line );
+
+    // // 第三行是丢包窗口持续时间
+    // getline( config_file, line );
+    // loss_window_duration_ = myatoi( line );
+
+    // //第四行是丢包率
+    // getline( config_file, line );
+    // loss_ratio_ = myatof( line );
+    
     string line;
 
     while ( trace_file.good() and getline( trace_file, line ) ) {
@@ -101,6 +134,22 @@ LinkQueue::LinkQueue( const string & link_name, const string & filename, const s
                                                  1, false, 250,
                                                  [] ( int, int & x ) { x = -1; } ) );
     }
+}
+
+bool LinkQueue::is_in_loss_window(const uint64_t now) {
+    // 若已过丢包窗口，直接返回false（避免重复判断）
+    if (now > loss_window_start_ + loss_window_duration_) {
+        in_loss_window_ = false;
+        return false;
+    }
+    // 若在丢包窗口时间范围内，返回true
+    in_loss_window_ = (now >= loss_window_start_);
+    return in_loss_window_;
+}
+
+bool LinkQueue::ratio_hit() {
+    // 生成 [0,99] 的随机整数，若 < 70 则命中丢包（70%概率）
+    return dist_(rng_) < static_cast<int>(loss_ratio_ * 100);
 }
 
 void LinkQueue::record_arrival( const uint64_t arrival_time, const size_t pkt_size, uint32_t ts)
@@ -194,6 +243,9 @@ struct Header // 0 0 8 0
 
 };
 
+
+
+
 void LinkQueue::read_packet( const string & contents )
 {
 
@@ -210,6 +262,11 @@ void LinkQueue::read_packet( const string & contents )
 
     const uint64_t now = timestamp();
 
+    if (is_in_loss_window(now) && ratio_hit()) {
+        record_drop(now, 1, contents.size(), tss);
+        return;
+    }
+
     if ( contents.size() > PACKET_SIZE ) {
         throw runtime_error( "packet size is greater than maximum" );
     }
@@ -222,13 +279,14 @@ void LinkQueue::read_packet( const string & contents )
     unsigned int bytes_before = packet_queue_->size_bytes();
     unsigned int packets_before = packet_queue_->size_packets();
 
-    packet_queue_->enqueue( QueuedPacket( contents, now ) );
+    packet_queue_->enqueue( QueuedPacket( contents, now) );
 
     assert( packet_queue_->size_packets() <= packets_before + 1 );
     assert( packet_queue_->size_bytes() <= bytes_before + contents.size() );
     
     unsigned int missing_packets = packets_before + 1 - packet_queue_->size_packets();
     unsigned int missing_bytes = bytes_before + contents.size() - packet_queue_->size_bytes();
+    
     if ( missing_packets > 0 || missing_bytes > 0 ) {
         record_drop( now, missing_packets, missing_bytes,tss );
     }
@@ -303,7 +361,8 @@ void LinkQueue::rationalize( const uint64_t now )
                 record_departure( this_delivery_time, packet_in_transit_,tss);
 
                 /* this packet is ready to go */
-                output_queue_.push( move( packet_in_transit_.contents ) );
+                output_queue_.push( std::make_pair( this_delivery_time + FIXED_DELAY_MS,
+                                                    std::move( packet_in_transit_.contents ) ) );
             }
         }
     }
@@ -311,26 +370,38 @@ void LinkQueue::rationalize( const uint64_t now )
 
 void LinkQueue::write_packets( FileDescriptor & fd )
 {
-    while ( not output_queue_.empty() ) {
-        fd.write( output_queue_.front() );
+    const uint64_t now = timestamp();
+    while ( (!output_queue_.empty()) && (output_queue_.front().first <= now) ) {
+        fd.write( output_queue_.front().second );
         output_queue_.pop();
     }
 }
 
 unsigned int LinkQueue::wait_time( void )
 {
-    const auto now = timestamp();
+    const uint64_t now = timestamp();
 
     rationalize( now );
 
-    if ( next_delivery_time() <= now ) {
+    // if any packet is ready to release now, don't wait
+    if ( !output_queue_.empty() && output_queue_.front().first <= now ) {
+        return 0;
+    }
+
+    const uint64_t ndt = next_delivery_time();
+    const uint64_t next_release = output_queue_.empty() ? std::numeric_limits<uint64_t>::max()
+                                                         : output_queue_.front().first;
+    const uint64_t next_event = std::min( ndt, next_release );
+
+    if ( next_event <= now ) {
         return 0;
     } else {
-        return next_delivery_time() - now;
+        return next_event - now;
     }
 }
 
 bool LinkQueue::pending_output( void ) const
 {
-    return not output_queue_.empty();
+    if ( output_queue_.empty() ) { return false; }
+    return output_queue_.front().first <= timestamp();
 }
