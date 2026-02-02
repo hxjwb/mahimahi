@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <cassert>
+#include <cctype>
 
 #include "link_queue.hh"
 #include "timestamp.hh"
@@ -15,10 +16,94 @@ using namespace std;
 uint64_t FIXED_DELAY_MS = 5;
 uint64_t FIXED_LOSS_START = 2500;
 uint64_t FIXED_LOSS_DURATION = 100;
+
+namespace {
+string trim_copy( const string & input )
+{
+    size_t start = 0;
+    while ( start < input.size() && isspace( static_cast<unsigned char>( input[start] ) ) ) {
+        start++;
+    }
+
+    size_t end = input.size();
+    while ( end > start && isspace( static_cast<unsigned char>( input[end - 1] ) ) ) {
+        end--;
+    }
+
+    return input.substr( start, end - start );
+}
+
+void apply_link_queue_config( const string & config_path,
+                              uint64_t & delay_ms,
+                              uint64_t & loss_start_ms,
+                              uint64_t & loss_duration_ms,
+                              double & loss_ratio )
+{
+    if ( config_path.empty() ) {
+        return;
+    }
+
+    ifstream config_file( config_path );
+    if ( not config_file.good() ) {
+        throw runtime_error( string( "error opening config for reading: " ) + config_path );
+    }
+
+    string line;
+    vector<string> positional_values;
+
+    while ( config_file.good() && getline( config_file, line ) ) {
+        string trimmed = trim_copy( line );
+        if ( trimmed.empty() || trimmed[0] == '#' ) {
+            continue;
+        }
+
+        const size_t eq_pos = trimmed.find( '=' );
+        if ( eq_pos == string::npos ) {
+            positional_values.push_back( trimmed );
+            continue;
+        }
+
+        const string key = trim_copy( trimmed.substr( 0, eq_pos ) );
+        const string value = trim_copy( trimmed.substr( eq_pos + 1 ) );
+
+        if ( key == "delay_ms" ) {
+            delay_ms = myatoi( value );
+        } else if ( key == "loss_start_ms" ) {
+            loss_start_ms = myatoi( value );
+        } else if ( key == "loss_duration_ms" ) {
+            loss_duration_ms = myatoi( value );
+        } else if ( key == "loss_ratio" ) {
+            loss_ratio = myatof( value );
+        } else if ( key == "FIXED_DELAY_MS" ) {
+            delay_ms = myatoi( value );
+        } else if ( key == "FIXED_LOSS_START" ) {
+            loss_start_ms = myatoi( value );
+        } else if ( key == "FIXED_LOSS_DURATION" ) {
+            loss_duration_ms = myatoi( value );
+        }
+    }
+
+    if ( not positional_values.empty() ) {
+        if ( positional_values.size() >= 1 ) {
+            delay_ms = myatoi( positional_values[0] );
+        }
+        if ( positional_values.size() >= 2 ) {
+            loss_start_ms = myatoi( positional_values[1] );
+        }
+        if ( positional_values.size() >= 3 ) {
+            loss_duration_ms = myatoi( positional_values[2] );
+        }
+        if ( positional_values.size() >= 4 ) {
+            loss_ratio = myatof( positional_values[3] );
+        }
+    }
+}
+} // namespace
 LinkQueue::LinkQueue( const string & link_name, const string & filename, const string & logfile,
                       const bool repeat, const bool graph_throughput, const bool graph_delay,
                       unique_ptr<AbstractPacketQueue> && packet_queue,
-                      const string & command_line )
+                      const string & command_line,
+                      const string & config_path )
     : next_delivery_( 0 ),
       schedule_(),
       base_timestamp_( timestamp() ),
@@ -39,6 +124,18 @@ LinkQueue::LinkQueue( const string & link_name, const string & filename, const s
       
 {
     assert_not_root();
+
+    uint64_t delay_ms = FIXED_DELAY_MS;
+    uint64_t loss_start_ms = FIXED_LOSS_START;
+    uint64_t loss_duration_ms = FIXED_LOSS_DURATION;
+    double loss_ratio = loss_ratio_;
+
+    apply_link_queue_config( config_path, delay_ms, loss_start_ms, loss_duration_ms, loss_ratio );
+
+    FIXED_DELAY_MS = delay_ms;
+    loss_window_start_ = loss_start_ms;
+    loss_window_duration_ = loss_duration_ms;
+    loss_ratio_ = loss_ratio;
 
     /* open filename and load schedule */
     ifstream trace_file( filename );
@@ -105,6 +202,14 @@ LinkQueue::LinkQueue( const string & link_name, const string & filename, const s
 
         *log_ << "# mahimahi mm-link (" << link_name << ") [" << filename << "] > " << logfile << endl;
         *log_ << "# command line: " << command_line << endl;
+        if ( not config_path.empty() ) {
+            *log_ << "# link_queue config: " << config_path << endl;
+        }
+        *log_ << "# link_queue params: delay_ms=" << FIXED_DELAY_MS
+              << " loss_start_ms=" << loss_window_start_
+              << " loss_duration_ms=" << loss_window_duration_
+              << " loss_ratio=" << loss_ratio_
+              << endl;
         *log_ << "# queue: " << packet_queue_->to_string() << endl;
         *log_ << "# init timestamp: " << initial_timestamp() << endl;
         *log_ << "# base timestamp: " << base_timestamp_ << endl;

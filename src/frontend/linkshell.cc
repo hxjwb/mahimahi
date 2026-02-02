@@ -18,6 +18,7 @@ void usage_error( const string & program_name )
     cerr << endl;
     cerr << "Options = --once" << endl;
     cerr << "          --uplink-log=FILENAME --downlink-log=FILENAME" << endl;
+    cerr << "          --link-config=FILENAME --uplink-config=FILENAME --downlink-config=FILENAME" << endl;
     cerr << "          --meter-uplink --meter-uplink-delay" << endl;
     cerr << "          --meter-downlink --meter-downlink-delay" << endl;
     cerr << "          --meter-all" << endl;
@@ -91,6 +92,9 @@ int main( int argc, char *argv[] )
         const option command_line_options[] = {
             { "uplink-log",           required_argument, nullptr, 'u' },
             { "downlink-log",         required_argument, nullptr, 'd' },
+            { "link-config",          required_argument, nullptr, 'c' },
+            { "uplink-config",        required_argument, nullptr, 'U' },
+            { "downlink-config",      required_argument, nullptr, 'D' },
             { "once",                       no_argument, nullptr, 'o' },
             { "meter-uplink",               no_argument, nullptr, 'm' },
             { "meter-downlink",             no_argument, nullptr, 'n' },
@@ -105,6 +109,7 @@ int main( int argc, char *argv[] )
         };
 
         string uplink_logfile, downlink_logfile;
+        string link_config, uplink_config, downlink_config;
         bool repeat = true;
         bool meter_uplink = false, meter_downlink = false;
         bool meter_uplink_delay = false, meter_downlink_delay = false;
@@ -112,7 +117,7 @@ int main( int argc, char *argv[] )
                uplink_queue_args, downlink_queue_args;
 
         while ( true ) {
-            const int opt = getopt_long( argc, argv, "u:d:", command_line_options, nullptr );
+            const int opt = getopt_long( argc, argv, "u:d:c:U:D:", command_line_options, nullptr );
             if ( opt == -1 ) { /* end of options */
                 break;
             }
@@ -123,6 +128,15 @@ int main( int argc, char *argv[] )
                 break;
             case 'd':
                 downlink_logfile = optarg;
+                break;
+            case 'c':
+                link_config = optarg;
+                break;
+            case 'U':
+                uplink_config = optarg;
+                break;
+            case 'D':
+                downlink_config = optarg;
                 break;
             case 'o':
                 repeat = false;
@@ -168,6 +182,15 @@ int main( int argc, char *argv[] )
             usage_error( argv[ 0 ] );
         }
 
+        if ( not link_config.empty() ) {
+            if ( uplink_config.empty() ) {
+                uplink_config = link_config;
+            }
+            if ( downlink_config.empty() ) {
+                downlink_config = link_config;
+            }
+        }
+
         const string uplink_filename = argv[ optind ];
         const string downlink_filename = argv[ optind + 1 ];
 
@@ -186,11 +209,11 @@ int main( int argc, char *argv[] )
         link_shell_app.start_uplink( "[link] ", command,
                                      "Uplink", uplink_filename, uplink_logfile, repeat, meter_uplink, meter_uplink_delay,
                                      get_packet_queue( uplink_queue_type, uplink_queue_args, argv[ 0 ] ),
-                                     command_line );
+                                     command_line, uplink_config );
 
         link_shell_app.start_downlink( "Downlink", downlink_filename, downlink_logfile, repeat, meter_downlink, meter_downlink_delay,
                                        get_packet_queue( downlink_queue_type, downlink_queue_args, argv[ 0 ] ),
-                                       command_line );
+                                       command_line, downlink_config );
 
         return link_shell_app.wait_for_exit();
     } catch ( const exception & e ) {
